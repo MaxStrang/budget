@@ -1,15 +1,14 @@
-import { firebaseConfig } from './config.js';
 import * as C from './calc.js';
+import * as L from './lock.js';
 
 const $ = s => document.querySelector(s);
 const root = $('#app'), sheet = $('#sheet');
-const LOCAL = 'mandagsplanen';
 const blank = () => ({ income: 0, payday: 25, fixed: [], weekly: [], goals: [], deposits: {} });
 const clean = d => ({ ...blank(), ...d });
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 let state = blank(), tab = 'plan', fresh = null;
-let fb = null, user = null, stopWatch = null;
+let unlocked = false;
 
 /* ---------- Hjälpare ---------- */
 // Bygger element. Text blir alltid textnoder, aldrig HTML.
@@ -40,12 +39,8 @@ function toast(t) {
 
 /* ---------- Spara ---------- */
 function save() {
-  if (fb && user) fb.save(user.uid, state).catch(() => toast('Kunde inte spara till ditt konto. Ladda om och försök igen.'));
-  else try { localStorage.setItem(LOCAL, JSON.stringify(state)); } catch { toast('Webbläsaren tillåter inte att något sparas här.'); }
+  L.save(state).catch(() => toast('Det gick inte att spara på den här enheten.'));
   render();
-}
-function readLocal() {
-  try { const d = JSON.parse(localStorage.getItem(LOCAL)); return d ? clean(d) : null; } catch { return null; }
 }
 
 /* ---------- Vyer ---------- */
@@ -258,69 +253,81 @@ function goalSheet(g) {
 
 /* ---------- Konto ---------- */
 function accountSheet() {
-  if (!fb) return openSheet(h('h2', null, 'Konto'), h('p', { style: 'margin:8px 0 20px' }, 'Inloggningen är inte kopplad än. Allt sparas bara på den här enheten. Följ steg 2 i README.md för att slå på konton.'),
-    h('button.btn', { onclick: () => sheet.close() }, 'Stäng'));
-  const err = h('p.err', { role: 'alert' });
-  openSheet(h('h2', null, 'Konto'), h('p', { style: 'margin:8px 0 20px;overflow-wrap:anywhere' }, `Inloggad som ${user.email}`), err,
-    h('button.btn', { onclick: async e => {
-      if (!navigator.onLine) { err.textContent = 'Du är offline. Anslut till nätet först så att inget försvinner.'; return; }
-      e.target.disabled = true; stopWatch?.();
-      try { await fb.logout(); } finally { location.reload(); }
-    } }, 'Logga ut'), h('button.btn.quiet', { onclick: () => sheet.close() }, 'Stäng'));
+  openSheet(h('h2', null, 'Konto'),
+    h('p', { style: 'margin:8px 0 20px' }, 'Budgeten finns krypterad på den här enheten och ingen annanstans. Spara en säkerhetskopia ibland, så kan du återställa den eller flytta till en ny telefon.'),
+    h('button.btn', { onclick: backup }, 'Spara säkerhetskopia'),
+    h('button.btn.quiet', { onclick: async () => { await L.forget().catch(() => {}); location.reload(); } }, 'Logga ut'),
+    h('button.btn.quiet', { onclick: () => sheet.close() }, 'Stäng'));
 }
-const authErrors = {
-  'auth/invalid-credential': 'Fel e-post eller lösenord.', 'auth/wrong-password': 'Fel e-post eller lösenord.', 'auth/user-not-found': 'Fel e-post eller lösenord.',
-  'auth/email-already-in-use': 'Det finns redan ett konto med den e-posten. Logga in i stället.',
-  'auth/invalid-email': 'Kontrollera e-postadressen.', 'auth/missing-email': 'Fyll i din e-post först.', 'auth/missing-password': 'Fyll i ditt lösenord.',
-  'auth/weak-password': 'Lösenordet behöver minst 6 tecken.', 'auth/password-does-not-meet-requirements': 'Välj ett längre och starkare lösenord.',
-  'auth/too-many-requests': 'För många försök. Vänta en stund och försök igen.', 'auth/network-request-failed': 'Ingen kontakt med servern. Kontrollera nätet.',
-  'auth/operation-not-allowed': 'Slå på E-post/lösenord under Authentication i Firebase (README.md, steg 2).',
-  'auth/admin-restricted-operation': 'Nya konton är avstängda.',
-};
-const authText = e => authErrors[e.code] || `Det gick inte (${e.code || e.message}).`;
-function loginView(signup = false) {
+async function backup() {
+  const file = new File([await L.backup()], `budget-${C.localToday()}.json`, { type: 'application/json' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = h('a', { href: URL.createObjectURL(file), download: file.name });
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+// Logga in, eller välj lösenord första gången. restored = inläst säkerhetskopia.
+function loginView(restored = null) {
+  const first = !L.exists() && !restored;
   const err = h('p.err', { role: 'alert' });
-  const btn = h('button.btn.save', null, signup ? 'Skapa konto' : 'Logga in');
+  const label = restored ? 'Återställ' : first ? 'Skapa lösenord' : 'Logga in';
+  const btn = h('button.btn.save', null, label);
+  const keep = h('input', { type: 'checkbox', name: 'keep' });
   const form = h('form', { novalidate: true, onsubmit: async e => {
-    e.preventDefault(); err.textContent = ''; btn.disabled = true;
-    const { email, password } = form.elements;
-    try { await fb[signup ? 'signup' : 'login'](email.value.trim(), password.value); }
-    catch (x) { err.textContent = authText(x); btn.disabled = false; }
+    e.preventDefault(); err.textContent = '';
+    const f = form.elements, pw = f.password.value;
+    if (!pw) { err.textContent = 'Fyll i ditt lösenord.'; return; }
+    if (first && pw.length < 10) { err.textContent = 'Lösenordet behöver minst 10 tecken.'; return; }
+    if (first && pw !== f.again.value) { err.textContent = 'Lösenorden är inte likadana.'; return; }
+    btn.disabled = true; btn.textContent = 'Låser upp…';
+    try {
+      if (first) { state = clean(L.oldData()); await L.create(pw, state); }
+      else { state = clean(await L.unlock(pw, restored || undefined)); if (restored) await L.save(state); }
+    } catch (x) {
+      err.textContent = x.name === 'OperationError' ? 'Fel lösenord.' : `Det gick inte (${x.message}).`;
+      btn.disabled = false; btn.textContent = label; return;
+    }
+    await (keep.checked ? L.remember() : L.forget()).catch(() => {});
+    enter();
   } },
-    field('email', 'E-post', '', { type: 'email', autocomplete: 'username', autocapitalize: 'none' }),
-    field('password', 'Lösenord', '', { type: 'password', autocomplete: signup ? 'new-password' : 'current-password', hint: signup ? 'minst 6 tecken' : null }),
+    // Dolt användarnamn så att telefonens lösenordshanterare kan spara och fylla i.
+    h('input', { type: 'text', name: 'username', value: 'budget', autocomplete: 'username', hidden: true }),
+    field('password', 'Lösenord', '', { type: 'password', autocomplete: first ? 'new-password' : 'current-password', hint: first ? 'minst 10 tecken' : null }),
+    first && field('again', 'Lösenordet igen', '', { type: 'password', autocomplete: 'new-password' }),
+    h('label.check', null, keep, 'Håll mig inloggad på den här enheten'),
     err, btn);
+  const file = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: async () => {
+    let blob;
+    try { blob = L.parseBackup(await file.files[0].text()); } catch { err.textContent = 'Filen är inte en säkerhetskopia från appen.'; file.value = ''; return; }
+    loginView(blob);
+  } });
+  const text = restored ? `Skriv lösenordet som gällde när kopian sparades.${L.exists() ? ' Budgeten på den här enheten ersätts av kopian.' : ''}`
+    : first ? 'Det krypterar din budget på den här enheten. Det går inte att återställa, så spara det i telefonens lösenordshanterare.'
+    : 'Se vad du kan spara på måndag och vad veckan får kosta.';
   root.replaceChildren(h('main.login', null,
-    h('h1', null, signup ? 'Skapa ditt konto' : 'Måndagsplanen'),
-    h('p.soft', { style: 'margin-top:8px' }, 'Se vad du kan spara varje måndag och vad veckan får kosta.'), form,
-    h('div', { style: 'margin-top:14px' },
-      h('button.linkish', { onclick: () => loginView(!signup) }, signup ? 'Jag har redan ett konto' : 'Skapa konto'),
-      !signup && h('button.linkish', { onclick: async () => {
-        try { await fb.reset(form.elements.email.value.trim()); err.textContent = ''; toast('Om kontot finns har vi skickat en länk för nytt lösenord.'); }
-        catch (x) { err.textContent = authText(x); }
-      } }, 'Glömt lösenordet'))));
+    h('h1', null, restored ? 'Återställ säkerhetskopia' : first ? 'Välj ett lösenord' : 'Måndagsplanen'),
+    h('p.soft', { style: 'margin-top:8px' }, text), form, file,
+    h('div', { style: 'margin-top:14px' }, restored
+      ? h('button.linkish', { onclick: () => loginView() }, 'Avbryt')
+      : h('button.linkish', { onclick: () => file.click() }, 'Läs in säkerhetskopia'))));
 }
-const message = t => root.replaceChildren(h('main.login', null, h('p', null, t), h('button.linkish', { onclick: () => location.reload() }, 'Ladda om')));
+function enter() { unlocked = true; navigator.storage?.persist?.(); render(); scrollTo(0, 0); }
 
 async function start() {
-  if (!firebaseConfig) { state = readLocal() || blank(); return render(); }
-  message('Hämtar din budget…');
-  fb = (await import('./firebase.js')).connect(firebaseConfig);
-  fb.onUser(u => {
-    stopWatch?.(); user = u;
-    if (!u) { if (sheet.open) sheet.close(); state = blank(); return loginView(); }
-    message('Hämtar din budget…');
-    let loaded = false;
-    stopWatch = fb.watch(u.uid, snap => {
-      if (loaded && snap.metadata.hasPendingWrites) return; // vår egen ändring, redan ritad
-      if (snap.exists()) { loaded = true; state = clean(snap.data()); return render(); }
-      if (snap.metadata.fromCache) return message('Du är offline. Anslut till nätet för att hämta din budget.');
-      // Nytt konto: ta med det som redan fyllts i på enheten.
-      loaded = true; state = readLocal() || blank(); localStorage.removeItem(LOCAL); save();
-    }, e => message(e.code === 'permission-denied' ? 'Databasen nekar åtkomst. Kontrollera reglerna i Firestore (README.md, steg 2).' : `Kunde inte hämta budgeten (${e.code}).`));
-  });
+  if (L.exists()) {
+    const data = await L.resume().catch(() => null);
+    if (data) { state = clean(data); return enter(); }
+  }
+  loginView();
 }
-start().catch(e => message(`Appen kunde inte starta. Kontrollera config.js. (${e.message})`));
+start();
+// Ändrat i en annan flik: hämta den nya versionen.
+addEventListener('storage', async e => {
+  if (!unlocked || e.key !== 'mandagsplanen.enc') return;
+  try { state = clean(await L.reread()); if (!sheet.open) render(); } catch { location.reload(); }
+});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 // Öppnas appen igen nästa dag ska rätt måndag visas.
 let shown = C.localToday();
